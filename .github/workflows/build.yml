@@ -1,0 +1,111 @@
+name: cbta-apk-build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # ====== শুধু এই ৩টা লাইন দরকার হলে বদলাবেন ======
+  APP_NAME: "INNOVA-CBT&A"
+  APP_ID: "com.nsda.cbta"
+  KEY_ALIAS: "cbta"
+  # পুরোনো build.yml-এ যে পাসওয়ার্ড ছিল সেটা এখানে বসান
+  KS_PASS: "cbta123456"
+  # ==================================================
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Signing key (created once, kept in this private repo)
+        run: |
+          if [ ! -f cbta-release.jks ]; then
+            keytool -genkeypair -v -keystore cbta-release.jks -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -dname "CN=CBTA, OU=NSDA, O=NSDA, L=Dhaka, C=BD"
+            echo "NEW_KEY=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Prepare project (unzip web app, create Android project)
+        run: |
+          set -e
+          zipf=$(ls *.zip | head -1)
+          echo "Using zip: $zipf"
+          rm -rf tmp_unzip www
+          mkdir -p tmp_unzip www
+          unzip -q "$zipf" -d tmp_unzip
+          idx=$(find tmp_unzip -name index.html | head -1)
+          if [ -z "$idx" ]; then echo "index.html not found in zip"; exit 1; fi
+          cp -r "$(dirname "$idx")"/. www/
+          ls -la www
+
+          npm init -y >/dev/null
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir=www
+          npx cap add android
+          npx cap sync android
+
+          # launcher icon
+          if [ -f www/icon-192.png ]; then
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            for d in android/app/src/main/res/mipmap-*; do
+              cp www/icon-192.png "$d/ic_launcher.png"
+              cp www/icon-192.png "$d/ic_launcher_round.png"
+              cp www/icon-192.png "$d/ic_launcher_foreground.png"
+            done
+          fi
+
+          # version code = run number (so each build can update the previous)
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/" android/app/build.gradle
+
+      - name: Build
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Collect APK (align + sign)
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          UNSIGNED=$(find android/app/build/outputs/apk/release -name "*.apk" | head -1)
+          echo "Unsigned: $UNSIGNED"
+          mkdir -p out
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" out/aligned.apk
+          "$BT/apksigner" sign --ks cbta-release.jks --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
+            --out "out/NSDA-CBTA.apk" out/aligned.apk
+          "$BT/apksigner" verify out/NSDA-CBTA.apk
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: INNOVA-CBTA-apk
+          path: out/INNOVA-CBTA.apk
+
+      - name: Save new signing key to repo
+        if: env.NEW_KEY == '1'
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add cbta-release.jks
+          git commit -m "Add signing key [skip ci]"
+          git push
