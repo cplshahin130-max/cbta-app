@@ -99,7 +99,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: INNOVA-CBTA-apk
-          path: out/INNOVA-CBTA.apk
+          path: "**/*.apk"
 
       - name: Save new signing key to repo
         if: env.NEW_KEY == '1'
